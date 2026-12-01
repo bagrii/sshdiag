@@ -24,7 +24,6 @@ import (
 // OperationTimeout limits each API operation, including all pages of a list.
 const OperationTimeout = 30 * time.Second
 
-// fetchSecurityGroupsByID returns visible security groups indexed by ID.
 func fetchSecurityGroupsByID(ctx context.Context,
 	networkClient *gophercloud.ServiceClient,
 ) (map[string]groups.SecGroup, error) {
@@ -53,7 +52,6 @@ func matchesIPFamily(ip net.IP, ver string) bool {
 	return ip.To16() != nil && ver == "IPv6"
 }
 
-// ruleMatchesRemoteIP checks the remote address restriction, resolving groups as needed.
 func ruleMatchesRemoteIP(ctx context.Context, networkClient *gophercloud.ServiceClient, srcIP net.IP,
 	rule rules.SecGroupRule,
 ) (bool, error) {
@@ -165,7 +163,6 @@ func securityGroupsAllowSSH(ctx context.Context, networkClient *gophercloud.Serv
 	return false, nil
 }
 
-// findFloatingIP returns the floating-IP mapping, or nil if none exists.
 func findFloatingIP(ctx context.Context, networkClient *gophercloud.ServiceClient, ip net.IP) (*floatingips.FloatingIP, error) {
 	ctx, cancel := context.WithTimeout(ctx, OperationTimeout)
 	defer cancel()
@@ -183,7 +180,6 @@ func findFloatingIP(ctx context.Context, networkClient *gophercloud.ServiceClien
 	return &allFloatingIPs[0], nil
 }
 
-// listPorts returns all ports matching the supplied filters.
 func listPorts(ctx context.Context, networkClient *gophercloud.ServiceClient, opts ports.ListOpts) ([]ports.Port, error) {
 	ctx, cancel := context.WithTimeout(ctx, OperationTimeout)
 	defer cancel()
@@ -355,7 +351,6 @@ func connectionResult(r SSHConnectResult, sgallow bool) (result, explanation str
 	return result, explanation
 }
 
-// main authenticates, evaluates security groups, and prints the result.
 func main() {
 	srcIP, dstIP := parseArgs()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
