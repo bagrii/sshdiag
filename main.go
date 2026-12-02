@@ -8,12 +8,14 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/gophercloud/gophercloud/v2"
 	"github.com/gophercloud/gophercloud/v2/openstack"
 
+	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/layer3/floatingips"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/security/addressgroups"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/security/groups"
@@ -44,7 +46,6 @@ func fetchSecurityGroupsByID(ctx context.Context,
 	return m, nil
 }
 
-// matchesIPFamily checks whether ip matches the rule's IPv4 or IPv6 family.
 func matchesIPFamily(ip net.IP, ver string) bool {
 	if ip.To4() != nil {
 		return ver == "IPv4"
@@ -196,11 +197,11 @@ func listPorts(ctx context.Context, networkClient *gophercloud.ServiceClient, op
 
 // resolveDestinationPort resolves a floating IP to its port, falling back to fixed IP lookup.
 // Multiple fixed-IP matches are ambiguous and return an error.
-func resolveDestinationPort(ctx context.Context, c *gophercloud.ServiceClient, ip net.IP) (ports.Port, error) {
+func resolveDestinationPort(ctx context.Context, networkClient *gophercloud.ServiceClient, ip net.IP) (ports.Port, error) {
 	if ip == nil {
 		return ports.Port{}, fmt.Errorf("invalid IP address")
 	}
-	floatingIP, err := findFloatingIP(ctx, c, ip)
+	floatingIP, err := findFloatingIP(ctx, networkClient, ip)
 	if err != nil {
 		return ports.Port{}, err
 	}
@@ -210,13 +211,13 @@ func resolveDestinationPort(ctx context.Context, c *gophercloud.ServiceClient, i
 		}
 		ctx, cancel := context.WithTimeout(ctx, OperationTimeout)
 		defer cancel()
-		port, err := ports.Get(ctx, c, floatingIP.PortID).Extract()
+		port, err := ports.Get(ctx, networkClient, floatingIP.PortID).Extract()
 		if err != nil {
 			return ports.Port{}, fmt.Errorf("failed to get port for floating IP %s: %w", ip, err)
 		}
 		return *port, nil
 	}
-	allPorts, err := listPorts(ctx, c, ports.ListOpts{FixedIPs: []ports.FixedIPOpts{{IPAddress: ip.String()}}})
+	allPorts, err := listPorts(ctx, networkClient, ports.ListOpts{FixedIPs: []ports.FixedIPOpts{{IPAddress: ip.String()}}})
 	if err != nil {
 		return ports.Port{}, err
 	}
@@ -232,6 +233,20 @@ func resolveDestinationPort(ctx context.Context, c *gophercloud.ServiceClient, i
 	default:
 		return allPorts[0], nil
 	}
+}
+
+func resolveServerStatus(ctx context.Context, computeClient *gophercloud.ServiceClient, port ports.Port) (string, error) {
+	if !strings.HasPrefix(port.DeviceOwner, "compute:") {
+		return "", fmt.Errorf("port device owner is not compute instance but \"%s\"",
+			port.DeviceOwner)
+	}
+	ctx, cancel := context.WithTimeout(ctx, OperationTimeout)
+	server, err := servers.Get(ctx, computeClient, port.DeviceID).Extract()
+	cancel()
+	if err != nil {
+		return "", err
+	}
+	return server.Status, nil
 }
 
 type SSHConnectStatus int
@@ -276,19 +291,17 @@ func trySSHConnect(ctx context.Context, dstIP net.IP) SSHConnectResult {
 	}
 }
 
-// exitWithUnknownResult prints UNKNOWN and exits with status 1.
 func exitWithUnknownResult(srcIP, dstIP net.IP, dstPortID string) {
-	printResult(srcIP, dstIP, "UNKNOWN", dstPortID, "The security group rules could not be fully evaluated. TCP probe was not run.")
+	printResult(srcIP, dstIP, "UNKNOWN", dstPortID, "unknown", "The security group rules could not be fully evaluated. TCP probe was not run.")
 	os.Exit(1)
 }
 
-// printResult reports security group permission and the TCP probe outcome.
-func printResult(srcIP, dstIP net.IP, result, dstPortID, explanation string) {
-	fmt.Printf("SSH diagnostic result: %s\nSource for security group evaluation: %s\nDestination: %s (TCP port 22)\nNetwork port: %s\n%s\n",
-		result, srcIP, dstIP, dstPortID, explanation)
+func printResult(srcIP, dstIP net.IP, result, dstPortID, serverStatus, explanation string) {
+	fmt.Printf("SSH diagnostic result: %s\nSource for security group evaluation: %s\nDestination: %s "+
+		"(TCP port 22)\nNetwork port: %s\nServer status: %s\n%s\n",
+		result, srcIP, dstIP, dstPortID, serverStatus, explanation)
 }
 
-// parseArgs reads the source and destination IPs, exiting on invalid input.
 func parseArgs() (srcIP net.IP, dstIP net.IP) {
 	src := flag.String("src", "", "Source IP address as seen by the destination security group (required)")
 	dst := flag.String("dst", "", "Destination private or floating IP address (required)")
@@ -312,7 +325,6 @@ func parseArgs() (srcIP net.IP, dstIP net.IP) {
 	return
 }
 
-// connectionResult combines security group permission with the TCP probe outcome.
 func connectionResult(r SSHConnectResult, sgallow bool) (result, explanation string) {
 	explanation = "Security groups: BLOCKED for --src. "
 	if sgallow {
@@ -373,6 +385,11 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Failed to create network client: %v\n", err)
 		exitWithUnknownResult(srcIP, dstIP, "unknown")
 	}
+	computeClient, err := openstack.NewComputeV2(providerClient, gophercloud.EndpointOpts{})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to create compute client: %v\n", err)
+		exitWithUnknownResult(srcIP, dstIP, "unknown")
+	}
 	secgroups, err := fetchSecurityGroupsByID(ctx, networkClient)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to fetch security groups: %v\n", err)
@@ -383,12 +400,18 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Failed to find port: %v\n", err)
 		exitWithUnknownResult(srcIP, dstIP, "unknown")
 	}
+	serverStatus, err := resolveServerStatus(ctx, computeClient, dstPort)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to resolve status of server: %s, error: %v\n",
+			dstPort.DeviceID, err)
+		exitWithUnknownResult(srcIP, dstIP, dstPort.ID)
+	}
 	allowed, err := securityGroupsAllowSSH(ctx, networkClient, srcIP, dstPort, secgroups)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to check SSH allowance: %v\n", err)
-		exitWithUnknownResult(srcIP, dstIP, "unknown")
+		exitWithUnknownResult(srcIP, dstIP, dstPort.ID)
 	}
 	probe := trySSHConnect(ctx, dstIP)
 	result, explanation := connectionResult(probe, allowed)
-	printResult(srcIP, dstIP, result, dstPort.ID, explanation)
+	printResult(srcIP, dstIP, result, dstPort.ID, serverStatus, explanation)
 }

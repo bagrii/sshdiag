@@ -1,8 +1,9 @@
 # sshdiag - OpenStack SSH Diagnostics
 
 `sshdiag` is a Go command-line tool that investigates SSH connectivity to an
-OpenStack instance. Given a client IP and a destination IP, it evaluates the
-destination port's security groups and attempts a TCP connection to port 22.
+OpenStack instance. Given a client IP and a destination IP, it finds the server,
+reads its status, checks the port's security groups, and tries a TCP connection
+to port 22.
 It makes no OpenStack infrastructure changes.
 
 ## What problem does it solve?
@@ -25,6 +26,7 @@ TCP connection, not the SSH protocol, authentication, or access from `--src`.
 - Go matching the version declared in `go.mod` (currently `1.27.4`) or a compatible
   newer toolchain.
 - OpenStack credentials in `OS_*` environment variables.
+- Access to the OpenStack Compute API to read the server's status.
 - API access to the relevant ports, floating IPs, security groups, and referenced
   address groups.
 - Network access from the machine running the tool to the destination for a
@@ -65,6 +67,10 @@ Use literal IP addresses, without CIDR suffixes.
 The tool first looks for a floating-IP mapping. If none exists, it looks up ports
 by fixed IP. If multiple ports have the same fixed IP, the tool returns an error because it cannot tell which port to use.
 
+The port must belong to a server. The tool stops with an error if the port
+belongs to something else, such as a router, or if it cannot read the server's
+status. It reports `UNKNOWN` and does not run the TCP probe in these cases.
+
 Authentication, API operations, and the TCP probe each have a 30-second timeout
 (`OperationTimeout`).
 
@@ -88,6 +94,7 @@ SSH diagnostic result: CONNECTED
 Source for security group evaluation: 192.0.2.10
 Destination: 203.0.113.20 (TCP port 22)
 Network port: 11111111-1111-4111-8111-111111111111
+Server status: ACTIVE
 Security groups: ALLOWED for --src. TCP port 22 accepted a connection; SSH protocol and authentication were not tested.
 The TCP probe uses this machine's routing and is not bound to --src; its result does not verify connectivity from --src.
 ```
@@ -106,6 +113,7 @@ SSH diagnostic result: REFUSED
 Source for security group evaluation: 192.0.2.10
 Destination: 203.0.113.20 (TCP port 22)
 Network port: 11111111-1111-4111-8111-111111111111
+Server status: ACTIVE
 Security groups: ALLOWED for --src. The TCP connection was refused.
 The TCP probe uses this machine's routing and is not bound to --src; its result does not verify connectivity from --src.
 ```
@@ -124,6 +132,7 @@ SSH diagnostic result: TIMEOUT
 Source for security group evaluation: 192.0.2.11
 Destination: 203.0.113.20 (TCP port 22)
 Network port: 11111111-1111-4111-8111-111111111111
+Server status: ACTIVE
 Security groups: BLOCKED for --src. The TCP connection attempt timed out; the cause is unknown.
 The TCP probe uses this machine's routing and is not bound to --src; its result does not verify connectivity from --src.
 ```
@@ -145,6 +154,7 @@ SSH diagnostic result: CONNECTED
 Source for security group evaluation: 2001:db8:1::10
 Destination: 2001:db8:2::20 (TCP port 22)
 Network port: 22222222-2222-4222-8222-222222222222
+Server status: ACTIVE
 Security groups: ALLOWED for --src. TCP port 22 accepted a connection; SSH protocol and authentication were not tested.
 The TCP probe uses this machine's routing and is not bound to --src; its result does not verify connectivity from --src.
 ```
@@ -161,6 +171,7 @@ SSH diagnostic result: CONNECTED
 Source for security group evaluation: 192.0.2.11
 Destination: 203.0.113.20 (TCP port 22)
 Network port: 11111111-1111-4111-8111-111111111111
+Server status: ACTIVE
 Security groups: BLOCKED for --src. TCP port 22 accepted a connection; SSH protocol and authentication were not tested.
 The TCP probe uses this machine's routing and is not bound to --src; its result does not verify connectivity from --src.
 ```
@@ -189,6 +200,7 @@ SSH diagnostic result: UNKNOWN
 Source for security group evaluation: 192.0.2.10
 Destination: 10.0.0.5 (TCP port 22)
 Network port: unknown
+Server status: unknown
 The security group rules could not be fully evaluated. TCP probe was not run.
 ```
 
@@ -203,6 +215,10 @@ The top-level diagnostic result describes the TCP probe when it runs. The
 `--src`. The probe is attempted even when the completed rule evaluation says
 `BLOCKED`.
 
+`Server status:` shows the status returned by OpenStack, such as `ACTIVE` or
+`SHUTOFF`. The tool still runs the TCP probe after reading a status other than
+`ACTIVE`. An `ACTIVE` server does not guarantee that SSH is running or reachable.
+
 | Diagnostic result | Meaning |
 | --- | --- |
 | `CONNECTED` | TCP/22 accepted a connection; no SSH handshake or authentication was tested. |
@@ -215,15 +231,15 @@ The top-level diagnostic result describes the TCP probe when it runs. The
 | `UNKNOWN` | Evaluation failed before the probe, or an unrecognized probe status was returned. |
 
 Operational errors are printed to standard error. The final report is printed
-to standard output. If authentication, destination lookup, or rule evaluation
-fails, the tool prints `UNKNOWN` and does not run the probe.
+to standard output. If authentication, destination lookup, the server check, or
+rule evaluation fails, the tool prints `UNKNOWN` and does not run the probe.
 
 ### Exit codes
 
 | Code | Current behavior |
 | --- | --- |
 | `0` | A completed diagnostic, including negative probe outcomes such as `REFUSED` or `TIMEOUT`; also `--help`. |
-| `1` | Authentication, API, destination lookup, or security-group evaluation failed before the probe. |
+| `1` | Authentication, API access, destination lookup, the server check, or security-group evaluation failed before the probe. |
 | `2` | Invalid or missing command-line arguments. |
 
 Do not treat exit code 0 as proof that SSH is reachable. Inspect the report.
@@ -243,8 +259,8 @@ Do not treat exit code 0 as proof that SSH is reachable. Inspect the report.
 - Address-group entries are parsed as CIDRs. Unparseable entries produce an
   evaluation error if no valid entry in that address group matches.
 - If an attached security group cannot be found, the tool reports UNKNOWN unless other groups allow SSH. The tool can only check groups your OpenStack account can access.
-- The tool does not inspect VM power state, guest firewalls, SSH configuration,
-  router topology, or local routing configuration. The TCP probe observes the
+- The tool reports the server's status. It does not check guest firewalls, SSH
+  configuration, routers, or local routes. The TCP probe observes the
   local machine's connection outcome without diagnosing its underlying cause.
 - The tool does not check whether port security is disabled or whether an IP is listed in a port's allowed address pairs. Results may be inaccurate in these cases.
 
