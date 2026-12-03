@@ -3,7 +3,8 @@
 `sshdiag` is a Go command-line tool that investigates SSH connectivity to an
 OpenStack instance. Given a client IP and a destination IP, it finds the server,
 reads its status, checks the port's security groups, and tries a TCP connection
-to port 22.
+to port 22. For a floating IP, it also shows the mapped fixed IP, router, and
+external network.
 It makes no OpenStack infrastructure changes.
 
 ## What problem does it solve?
@@ -28,7 +29,8 @@ TCP connection, not the SSH protocol, authentication, or access from `--src`.
 - OpenStack credentials in `OS_*` environment variables.
 - Access to the OpenStack Compute API to read the server's status.
 - API access to the relevant ports, floating IPs, security groups, and referenced
-  address groups.
+  address groups. For floating IPs, access to the router and external network
+  is also required.
 - Network access from the machine running the tool to the destination for a
   meaningful TCP probe.
 
@@ -67,6 +69,10 @@ Use literal IP addresses, without CIDR suffixes.
 The tool first looks for a floating-IP mapping. If none exists, it looks up ports
 by fixed IP. If multiple ports have the same fixed IP, the tool returns an error because it cannot tell which port to use.
 
+For a floating IP, the tool reads its router and external network. If either
+lookup fails, it reports `UNKNOWN` and does not run the TCP probe. For a fixed
+IP, these lookups are skipped and the extra fields are not printed.
+
 The port must belong to a server. The tool stops with an error if the port
 belongs to something else, such as a router, or if it cannot read the server's
 status. It reports `UNKNOWN` and does not run the TCP probe in these cases.
@@ -92,7 +98,10 @@ from `192.0.2.10/32`, and the local machine can reach its floating IP:
 ```text
 SSH diagnostic result: CONNECTED
 Source for security group evaluation: 192.0.2.10
-Destination: 203.0.113.20 (TCP port 22)
+Destination: 203.0.113.20 (floating IP) (TCP port 22)
+Fixed IP: 10.0.0.5
+Router: lab-router (admin UP)
+External network: public
 Network port: 11111111-1111-4111-8111-111111111111
 Server status: ACTIVE
 Security groups: ALLOWED for --src. TCP port 22 accepted a connection; SSH protocol and authentication were not tested.
@@ -111,7 +120,10 @@ service is listening on port 22. Refusal alone does not establish its cause.
 ```text
 SSH diagnostic result: REFUSED
 Source for security group evaluation: 192.0.2.10
-Destination: 203.0.113.20 (TCP port 22)
+Destination: 203.0.113.20 (floating IP) (TCP port 22)
+Fixed IP: 10.0.0.5
+Router: lab-router (admin UP)
+External network: public
 Network port: 11111111-1111-4111-8111-111111111111
 Server status: ACTIVE
 Security groups: ALLOWED for --src. The TCP connection was refused.
@@ -130,7 +142,10 @@ also receives no response before its deadline:
 ```text
 SSH diagnostic result: TIMEOUT
 Source for security group evaluation: 192.0.2.11
-Destination: 203.0.113.20 (TCP port 22)
+Destination: 203.0.113.20 (floating IP) (TCP port 22)
+Fixed IP: 10.0.0.5
+Router: lab-router (admin UP)
+External network: public
 Network port: 11111111-1111-4111-8111-111111111111
 Server status: ACTIVE
 Security groups: BLOCKED for --src. The TCP connection attempt timed out; the cause is unknown.
@@ -143,7 +158,7 @@ may use a different source address or encounter another network problem.
 ### IPv6: matching IPv6 ingress rule
 
 Assume a stateful IPv6 rule permits TCP/22 from `2001:db8:1::10/128` to the
-destination, and the local machine has working IPv6 connectivity:
+destination's fixed IP, and the local machine has working IPv6 connectivity:
 
 ```bash
 ./sshdiag --src 2001:db8:1::10 --dst 2001:db8:2::20
@@ -169,7 +184,10 @@ permitted source address, output can legitimately contain:
 ```text
 SSH diagnostic result: CONNECTED
 Source for security group evaluation: 192.0.2.11
-Destination: 203.0.113.20 (TCP port 22)
+Destination: 203.0.113.20 (floating IP) (TCP port 22)
+Fixed IP: 10.0.0.5
+Router: lab-router (admin UP)
+External network: public
 Network port: 11111111-1111-4111-8111-111111111111
 Server status: ACTIVE
 Security groups: BLOCKED for --src. TCP port 22 accepted a connection; SSH protocol and authentication were not tested.
@@ -219,6 +237,18 @@ The top-level diagnostic result describes the TCP probe when it runs. The
 `SHUTOFF`. The tool still runs the TCP probe after reading a status other than
 `ACTIVE`. An `ACTIVE` server does not guarantee that SSH is running or reachable.
 
+For floating-IP destinations, the report also includes:
+
+| Field | Meaning |
+| --- | --- |
+| `Fixed IP` | The server address mapped to the floating IP. |
+| `Router` | The router's name and whether it is enabled (`admin UP`) or disabled (`admin DOWN`). |
+| `External network` | The name of the network that provides the floating IP. |
+
+`admin UP` is a setting, not proof that the router or the network path works.
+These fields describe the floating-IP mapping; the TCP probe still connects to
+the destination passed in `--dst`.
+
 | Diagnostic result | Meaning |
 | --- | --- |
 | `CONNECTED` | TCP/22 accepted a connection; no SSH handshake or authentication was tested. |
@@ -231,8 +261,9 @@ The top-level diagnostic result describes the TCP probe when it runs. The
 | `UNKNOWN` | Evaluation failed before the probe, or an unrecognized probe status was returned. |
 
 Operational errors are printed to standard error. The final report is printed
-to standard output. If authentication, destination lookup, the server check, or
-rule evaluation fails, the tool prints `UNKNOWN` and does not run the probe.
+to standard output. If authentication, destination lookup, router or network
+lookup, the server check, or rule evaluation fails, the tool prints `UNKNOWN`
+and does not run the probe.
 
 ### Exit codes
 
@@ -259,8 +290,9 @@ Do not treat exit code 0 as proof that SSH is reachable. Inspect the report.
 - Address-group entries are parsed as CIDRs. Unparseable entries produce an
   evaluation error if no valid entry in that address group matches.
 - If an attached security group cannot be found, the tool reports UNKNOWN unless other groups allow SSH. The tool can only check groups your OpenStack account can access.
-- The tool reports the server's status. It does not check guest firewalls, SSH
-  configuration, routers, or local routes. The TCP probe observes the
+- The tool reports the server's status and, for floating IPs, the router's admin
+  setting and external network name. It does not check guest firewalls, SSH
+  configuration, router routes, or local routes. The TCP probe observes the
   local machine's connection outcome without diagnosing its underlying cause.
 - The tool does not check whether port security is disabled or whether an IP is listed in a port's allowed address pairs. Results may be inaccurate in these cases.
 

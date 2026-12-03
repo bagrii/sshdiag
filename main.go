@@ -17,9 +17,11 @@ import (
 
 	"github.com/gophercloud/gophercloud/v2/openstack/compute/v2/servers"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/layer3/floatingips"
+	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/layer3/routers"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/security/addressgroups"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/security/groups"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/extensions/security/rules"
+	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/networks"
 	"github.com/gophercloud/gophercloud/v2/openstack/networking/v2/ports"
 )
 
@@ -181,6 +183,27 @@ func findFloatingIP(ctx context.Context, networkClient *gophercloud.ServiceClien
 	return &allFloatingIPs[0], nil
 }
 
+func findRouterAndNetwork(ctx context.Context, networkClient *gophercloud.ServiceClient,
+	ip *floatingips.FloatingIP,
+) (*routers.Router, *networks.Network, error) {
+	if ip == nil {
+		return nil, nil, nil
+	}
+	tmctx, cancel := context.WithTimeout(ctx, OperationTimeout)
+	defer cancel()
+	router, err := routers.Get(tmctx, networkClient, ip.RouterID).Extract()
+	if err != nil {
+		return nil, nil, err
+	}
+	tmctx, cancel = context.WithTimeout(ctx, OperationTimeout)
+	defer cancel()
+	network, err := networks.Get(tmctx, networkClient, ip.FloatingNetworkID).Extract()
+	if err != nil {
+		return nil, nil, err
+	}
+	return router, network, nil
+}
+
 func listPorts(ctx context.Context, networkClient *gophercloud.ServiceClient, opts ports.ListOpts) ([]ports.Port, error) {
 	ctx, cancel := context.WithTimeout(ctx, OperationTimeout)
 	defer cancel()
@@ -197,13 +220,11 @@ func listPorts(ctx context.Context, networkClient *gophercloud.ServiceClient, op
 
 // resolveDestinationPort resolves a floating IP to its port, falling back to fixed IP lookup.
 // Multiple fixed-IP matches are ambiguous and return an error.
-func resolveDestinationPort(ctx context.Context, networkClient *gophercloud.ServiceClient, ip net.IP) (ports.Port, error) {
+func resolveDestinationPort(ctx context.Context, networkClient *gophercloud.ServiceClient, ip net.IP,
+	floatingIP *floatingips.FloatingIP,
+) (ports.Port, error) {
 	if ip == nil {
 		return ports.Port{}, fmt.Errorf("invalid IP address")
-	}
-	floatingIP, err := findFloatingIP(ctx, networkClient, ip)
-	if err != nil {
-		return ports.Port{}, err
 	}
 	if floatingIP != nil {
 		if floatingIP.PortID == "" {
@@ -266,6 +287,18 @@ type SSHConnectResult struct {
 	Err    error
 }
 
+type ResultOutput struct {
+	SrcIP        net.IP
+	DstIP        net.IP
+	Result       string
+	DstPortID    string
+	ServerStatus string
+	Explanation  string
+	FloatingIP   *floatingips.FloatingIP
+	Router       *routers.Router
+	Network      *networks.Network
+}
+
 func trySSHConnect(ctx context.Context, dstIP net.IP) SSHConnectResult {
 	tmctx, cancel := context.WithTimeout(ctx, OperationTimeout)
 	defer cancel()
@@ -292,14 +325,49 @@ func trySSHConnect(ctx context.Context, dstIP net.IP) SSHConnectResult {
 }
 
 func exitWithUnknownResult(srcIP, dstIP net.IP, dstPortID string) {
-	printResult(srcIP, dstIP, "UNKNOWN", dstPortID, "unknown", "The security group rules could not be fully evaluated. TCP probe was not run.")
+	ro := ResultOutput{
+		SrcIP:        srcIP,
+		DstIP:        dstIP,
+		Result:       "UNKNOWN",
+		DstPortID:    dstPortID,
+		ServerStatus: "unknown",
+		Explanation:  "The security group rules could not be fully evaluated. TCP probe was not run.",
+	}
+	printResult(&ro)
 	os.Exit(1)
 }
 
-func printResult(srcIP, dstIP net.IP, result, dstPortID, serverStatus, explanation string) {
-	fmt.Printf("SSH diagnostic result: %s\nSource for security group evaluation: %s\nDestination: %s "+
-		"(TCP port 22)\nNetwork port: %s\nServer status: %s\n%s\n",
-		result, srcIP, dstIP, dstPortID, serverStatus, explanation)
+func printResult(r *ResultOutput) {
+	dstIP := r.DstIP.String()
+	if r.FloatingIP != nil {
+		dstIP += " (floating IP)"
+	}
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("SSH diagnostic result: %s\n", r.Result))
+	b.WriteString(fmt.Sprintf("Source for security group evaluation: %s\n", r.SrcIP))
+	b.WriteString(fmt.Sprintf("Destination: %s (TCP port 22)\n", dstIP))
+	if r.FloatingIP != nil {
+		b.WriteString(fmt.Sprintf("Fixed IP: %s\n", r.FloatingIP.FixedIP))
+	}
+	if r.Router != nil {
+		adminStateUp := "DOWN"
+		if r.Router.AdminStateUp {
+			adminStateUp = "UP"
+		}
+		b.WriteString(fmt.Sprintf("Router: %s (admin %s)\n", r.Router.Name, adminStateUp))
+	}
+	if r.Network != nil {
+		b.WriteString(fmt.Sprintf("External network: %s\n", r.Network.Name))
+	}
+	b.WriteString(fmt.Sprintf("Network port: %s\n", r.DstPortID))
+	b.WriteString(fmt.Sprintf("Server status: %s\n", r.ServerStatus))
+	b.WriteString(r.Explanation)
+
+	fmt.Println(b.String())
+
+	// fmt.Printf("SSH diagnostic result: %s\nSource for security group evaluation: %s\nDestination: %s "+
+	// 	"(TCP port 22)\nNetwork port: %s\nServer status: %s\n%s\n",
+	// 	r.Result, r.SrcIP, r.DstIP, r.DstPortID, r.ServerStatus, s.Explanation)
 }
 
 func parseArgs() (srcIP net.IP, dstIP net.IP) {
@@ -395,9 +463,19 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Failed to fetch security groups: %v\n", err)
 		exitWithUnknownResult(srcIP, dstIP, "unknown")
 	}
-	dstPort, err := resolveDestinationPort(ctx, networkClient, dstIP)
+	floatingIP, err := findFloatingIP(ctx, networkClient, dstIP)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to check whether IP is floating IP: %v\n", err)
+		exitWithUnknownResult(srcIP, dstIP, "unknown")
+	}
+	dstPort, err := resolveDestinationPort(ctx, networkClient, dstIP, floatingIP)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to find port: %v\n", err)
+		exitWithUnknownResult(srcIP, dstIP, "unknown")
+	}
+	router, network, err := findRouterAndNetwork(ctx, networkClient, floatingIP)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to extract network and router from floating IP: %v\n", err)
 		exitWithUnknownResult(srcIP, dstIP, "unknown")
 	}
 	serverStatus, err := resolveServerStatus(ctx, computeClient, dstPort)
@@ -413,5 +491,16 @@ func main() {
 	}
 	probe := trySSHConnect(ctx, dstIP)
 	result, explanation := connectionResult(probe, allowed)
-	printResult(srcIP, dstIP, result, dstPort.ID, serverStatus, explanation)
+	ro := ResultOutput{
+		SrcIP:        srcIP,
+		DstIP:        dstIP,
+		Result:       result,
+		DstPortID:    dstPort.ID,
+		ServerStatus: serverStatus,
+		Explanation:  explanation,
+		FloatingIP:   floatingIP,
+		Router:       router,
+		Network:      network,
+	}
+	printResult(&ro)
 }
