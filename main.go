@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/signal"
@@ -272,6 +273,29 @@ func resolveServerStatus(ctx context.Context, computeClient *gophercloud.Service
 
 type SSHConnectStatus int
 
+func (s SSHConnectStatus) String() string {
+	switch s {
+	case CSConnected:
+		return "CONNECTED"
+	case CSRefused:
+		return "REFUSED"
+	case CSTimeout:
+		return "TIMEOUT"
+	case CSCancelled:
+		return "CANCELED"
+	case CSNetunreach:
+		return "NETWORK_UNREACHABLE"
+	case CSHostunreach:
+		return "HOST_UNREACHABLE"
+	case CSError:
+		return "ERROR"
+	case CSUnknown:
+		return "UNKNOWN"
+	default:
+		return "UNKNOWN"
+	}
+}
+
 const (
 	CSConnected = iota
 	CSRefused
@@ -280,6 +304,7 @@ const (
 	CSNetunreach
 	CSHostunreach
 	CSError
+	CSUnknown
 )
 
 type SSHConnectResult struct {
@@ -287,10 +312,19 @@ type SSHConnectResult struct {
 	Err    error
 }
 
+func (s SSHConnectResult) String() string {
+	status := s.Status.String()
+	if s.Status == CSError {
+		status = fmt.Sprintf("%s(%v)", status, s.Err)
+	}
+	return status
+}
+
 type ResultOutput struct {
 	SrcIP        net.IP
 	DstIP        net.IP
-	Result       string
+	SSHResult    SSHConnectResult
+	Policy       bool
 	DstPortID    string
 	ServerStatus string
 	Explanation  string
@@ -328,7 +362,7 @@ func exitWithUnknownResult(srcIP, dstIP net.IP, dstPortID string) {
 	ro := ResultOutput{
 		SrcIP:        srcIP,
 		DstIP:        dstIP,
-		Result:       "UNKNOWN",
+		SSHResult:    SSHConnectResult{Status: CSUnknown, Err: nil},
 		DstPortID:    dstPortID,
 		ServerStatus: "unknown",
 		Explanation:  "The security group rules could not be fully evaluated. TCP probe was not run.",
@@ -343,38 +377,35 @@ func printResult(r *ResultOutput) {
 		dstIP += " (floating IP)"
 	}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("SSH diagnostic result: %s\n", r.Result))
-	b.WriteString(fmt.Sprintf("Source for security group evaluation: %s\n", r.SrcIP))
-	b.WriteString(fmt.Sprintf("Destination: %s (TCP port 22)\n", dstIP))
+	fmt.Fprintf(&b, "SSH diagnostic result: %s\n", r.SSHResult.Status.String())
+	fmt.Fprintf(&b, "Source for security group evaluation: %s\n", r.SrcIP)
+	fmt.Fprintf(&b, "Destination: %s (TCP port 22)\n", dstIP)
 	if r.FloatingIP != nil {
-		b.WriteString(fmt.Sprintf("Fixed IP: %s\n", r.FloatingIP.FixedIP))
+		fmt.Fprintf(&b, "Fixed IP: %s\n", r.FloatingIP.FixedIP)
 	}
 	if r.Router != nil {
 		adminStateUp := "DOWN"
 		if r.Router.AdminStateUp {
 			adminStateUp = "UP"
 		}
-		b.WriteString(fmt.Sprintf("Router: %s (admin %s)\n", r.Router.Name, adminStateUp))
+		fmt.Fprintf(&b, "Router: %s (admin %s)\n", r.Router.Name, adminStateUp)
 	}
 	if r.Network != nil {
-		b.WriteString(fmt.Sprintf("External network: %s\n", r.Network.Name))
+		fmt.Fprintf(&b, "External network: %s\n", r.Network.Name)
 	}
-	b.WriteString(fmt.Sprintf("Network port: %s\n", r.DstPortID))
-	b.WriteString(fmt.Sprintf("Server status: %s\n", r.ServerStatus))
+	fmt.Fprintf(&b, "Network port: %s\n", r.DstPortID)
+	fmt.Fprintf(&b, "Server status: %s\n", r.ServerStatus)
 	b.WriteString(r.Explanation)
 
 	fmt.Println(b.String())
-
-	// fmt.Printf("SSH diagnostic result: %s\nSource for security group evaluation: %s\nDestination: %s "+
-	// 	"(TCP port 22)\nNetwork port: %s\nServer status: %s\n%s\n",
-	// 	r.Result, r.SrcIP, r.DstIP, r.DstPortID, r.ServerStatus, s.Explanation)
 }
 
-func parseArgs() (srcIP net.IP, dstIP net.IP) {
+func parseArgs() (srcIP net.IP, dstIP net.IP, watchSeconds int) {
 	src := flag.String("src", "", "Source IP address as seen by the destination security group (required)")
 	dst := flag.String("dst", "", "Destination private or floating IP address (required)")
+	watch := flag.Int("watch", 0, "Repeat checks every N seconds (optional; 0 runs once)")
 	flag.Usage = func() {
-		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s --src IP --dst IP\n\nChecks whether OpenStack security groups permit SSH (TCP port 22) "+
+		fmt.Fprintf(flag.CommandLine.Output(), "Usage: %s --src IP --dst IP [--watch SECONDS]\n\nChecks whether OpenStack security groups permit SSH (TCP port 22) "+
 			"from the source to the destination.\n"+
 			"--src is used for security group evaluation only.\n"+
 			"It does not bind the TCP probe to that address.\n"+
@@ -390,57 +421,129 @@ func parseArgs() (srcIP net.IP, dstIP net.IP) {
 		flag.Usage()
 		os.Exit(2)
 	}
+	if *watch < 0 || int64(*watch) > int64((1<<63-1)/time.Second) {
+		fmt.Fprintln(flag.CommandLine.Output(), "--watch must be a non-negative integer number of seconds.")
+		flag.Usage()
+		os.Exit(2)
+	}
+	watchSeconds = *watch
 	return
 }
 
-func connectionResult(r SSHConnectResult, sgallow bool) (result, explanation string) {
-	explanation = "Security groups: BLOCKED for --src. "
+func connectionResult(r SSHConnectResult, sgallow bool) string {
+	explanation := "Security groups: BLOCKED for --src. "
 	if sgallow {
 		explanation = "Security groups: ALLOWED for --src. "
 	}
 	switch r.Status {
 	case CSConnected:
-		result = "CONNECTED"
 		explanation += "TCP port 22 accepted a connection; SSH protocol and authentication were not tested."
 	case CSRefused:
-		result = "REFUSED"
 		explanation += "The TCP connection was refused."
 	case CSTimeout:
-		result = "TIMEOUT"
 		explanation += "The TCP connection attempt timed out; the cause is unknown."
 	case CSCancelled:
-		result = "CANCELED"
 		explanation += "The TCP connection attempt was canceled."
 	case CSNetunreach:
-		result = "NETWORK_UNREACHABLE"
 		explanation += "The TCP probe reported the network unreachable."
 	case CSHostunreach:
-		result = "HOST_UNREACHABLE"
 		explanation += "The TCP probe reported the host unreachable."
 	case CSError:
-		result = "ERROR"
 		explanation += "The TCP connection attempt failed."
 		if r.Err != nil {
 			explanation += fmt.Sprintf(" Error: %v.", r.Err)
 		}
 	default:
-		result = "UNKNOWN"
 		explanation += "The TCP probe returned an unrecognized status."
 	}
 	explanation += "\nThe TCP probe uses this machine's routing and is not bound to --src; its result does not verify connectivity from --src."
-	return result, explanation
+	return explanation
+}
+
+func takeSnapshot(ctx context.Context, networkClient *gophercloud.ServiceClient,
+	computeClient *gophercloud.ServiceClient, srcIP, dstIP net.IP,
+) (*ResultOutput, error) {
+	secgroups, err := fetchSecurityGroupsByID(ctx, networkClient)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch security groups: %w", err)
+	}
+	floatingIP, err := findFloatingIP(ctx, networkClient, dstIP)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check whether IP is floating IP: %w", err)
+	}
+	dstPort, err := resolveDestinationPort(ctx, networkClient, dstIP, floatingIP)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find port: %w", err)
+	}
+	router, network, err := findRouterAndNetwork(ctx, networkClient, floatingIP)
+	if err != nil {
+		return nil, fmt.Errorf("failed to extract network and router from floating IP: %w", err)
+	}
+	serverStatus, err := resolveServerStatus(ctx, computeClient, dstPort)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve status of server: %s, error: %w",
+			dstPort.DeviceID, err)
+	}
+	allowed, err := securityGroupsAllowSSH(ctx, networkClient, srcIP, dstPort, secgroups)
+	if err != nil {
+		return nil, fmt.Errorf("failed to check SSH allowance: %w", err)
+	}
+	connResult := trySSHConnect(ctx, dstIP)
+	explanation := connectionResult(connResult, allowed)
+	return &ResultOutput{
+		SrcIP:        srcIP,
+		DstIP:        dstIP,
+		SSHResult:    connResult,
+		Policy:       allowed,
+		DstPortID:    dstPort.ID,
+		ServerStatus: serverStatus,
+		Explanation:  explanation,
+		FloatingIP:   floatingIP,
+		Router:       router,
+		Network:      network,
+	}, nil
+}
+
+func snapshotStatus(curr, prev *ResultOutput) string {
+	policy2str := func(p bool) string {
+		policy := "BLOCKED"
+		if p {
+			policy = "ALLOW"
+		}
+		return policy
+	}
+	var changes []string
+	if prev != nil {
+		if prev.ServerStatus != curr.ServerStatus {
+			changes = append(changes, fmt.Sprintf("Instance changed: %s -> %s",
+				prev.ServerStatus, curr.ServerStatus))
+		}
+		if prev.SSHResult.Status != curr.SSHResult.Status {
+			changes = append(changes, fmt.Sprintf("TCP changed: %s -> %s",
+				prev.SSHResult.Status, curr.SSHResult.Status))
+		}
+		if prev.Policy != curr.Policy {
+			changes = append(changes, fmt.Sprintf("Policy changed: %s -> %s",
+				policy2str(prev.Policy), policy2str(curr.Policy)))
+		}
+	}
+	if len(changes) > 0 {
+		return strings.Join(changes, ";")
+	}
+	return fmt.Sprintf("Instance %s | Policy %s | TCP %s",
+		curr.ServerStatus, policy2str(curr.Policy), curr.SSHResult)
 }
 
 func main() {
-	srcIP, dstIP := parseArgs()
+	srcIP, dstIP, watchSeconds := parseArgs()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-
 	opts, err := openstack.AuthOptionsFromEnv()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Failed to read env: %v\n", err)
 		exitWithUnknownResult(srcIP, dstIP, "unknown")
 	}
+	opts.AllowReauth = true
 	authCtx, cancelAuth := context.WithTimeout(ctx, OperationTimeout)
 	providerClient, err := openstack.AuthenticatedClient(authCtx, opts)
 	cancelAuth()
@@ -458,49 +561,42 @@ func main() {
 		fmt.Fprintf(os.Stderr, "failed to create compute client: %v\n", err)
 		exitWithUnknownResult(srcIP, dstIP, "unknown")
 	}
-	secgroups, err := fetchSecurityGroupsByID(ctx, networkClient)
+	log.SetFlags(log.Flags() & ^log.Ldate)
+	prevSnapshot, err := takeSnapshot(ctx, networkClient, computeClient, srcIP, dstIP)
+	var printedSnapshot bool
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to fetch security groups: %v\n", err)
-		exitWithUnknownResult(srcIP, dstIP, "unknown")
+		log.Printf("Check failed: %v\n", err)
+		if watchSeconds == 0 {
+			exitWithUnknownResult(srcIP, dstIP, "unknown")
+		}
+	} else {
+		printResult(prevSnapshot)
+		printedSnapshot = true
 	}
-	floatingIP, err := findFloatingIP(ctx, networkClient, dstIP)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to check whether IP is floating IP: %v\n", err)
-		exitWithUnknownResult(srcIP, dstIP, "unknown")
+	if watchSeconds == 0 {
+		return
 	}
-	dstPort, err := resolveDestinationPort(ctx, networkClient, dstIP, floatingIP)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to find port: %v\n", err)
-		exitWithUnknownResult(srcIP, dstIP, "unknown")
+	fmt.Printf("Watching for changes every %d seconds. Press Ctrl-C to stop.\n", watchSeconds)
+	ticker := time.NewTicker(time.Duration(watchSeconds) * time.Second)
+	defer ticker.Stop()
+_loop:
+	for {
+		select {
+		case <-ctx.Done():
+			fmt.Println("Exiting....")
+			break _loop
+		case <-ticker.C:
+			if currSnapshot, err := takeSnapshot(ctx, networkClient, computeClient, srcIP, dstIP); err != nil {
+				log.Printf("Check failed: %v\n", err)
+			} else {
+				if !printedSnapshot {
+					printResult(currSnapshot)
+					printedSnapshot = true
+				} else {
+					log.Println(snapshotStatus(currSnapshot, prevSnapshot))
+				}
+				prevSnapshot = currSnapshot
+			}
+		}
 	}
-	router, network, err := findRouterAndNetwork(ctx, networkClient, floatingIP)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to extract network and router from floating IP: %v\n", err)
-		exitWithUnknownResult(srcIP, dstIP, "unknown")
-	}
-	serverStatus, err := resolveServerStatus(ctx, computeClient, dstPort)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to resolve status of server: %s, error: %v\n",
-			dstPort.DeviceID, err)
-		exitWithUnknownResult(srcIP, dstIP, dstPort.ID)
-	}
-	allowed, err := securityGroupsAllowSSH(ctx, networkClient, srcIP, dstPort, secgroups)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to check SSH allowance: %v\n", err)
-		exitWithUnknownResult(srcIP, dstIP, dstPort.ID)
-	}
-	probe := trySSHConnect(ctx, dstIP)
-	result, explanation := connectionResult(probe, allowed)
-	ro := ResultOutput{
-		SrcIP:        srcIP,
-		DstIP:        dstIP,
-		Result:       result,
-		DstPortID:    dstPort.ID,
-		ServerStatus: serverStatus,
-		Explanation:  explanation,
-		FloatingIP:   floatingIP,
-		Router:       router,
-		Network:      network,
-	}
-	printResult(&ro)
 }

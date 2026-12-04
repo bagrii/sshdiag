@@ -56,6 +56,7 @@ cloud's RC-file instructions for providing credentials.
 
 ```bash
 ./sshdiag --src CLIENT_IP --dst DESTINATION_IP
+./sshdiag --src CLIENT_IP --dst DESTINATION_IP --watch 5
 ./sshdiag --help
 ```
 
@@ -63,6 +64,11 @@ cloud's RC-file instructions for providing credentials.
 | --- | --- |
 | `--src` | Required IPv4 or IPv6 client address as seen by the destination's security group. Used only for rule evaluation. |
 | `--dst` | Required destination fixed or floating IP address. Also used as the TCP probe destination. |
+| `--watch` | Optional integer interval in seconds. Use `--watch 5` to repeat every five seconds. Omit it or use `0` to run once. |
+
+In watch mode, the tool prints the first report, then logs later checks and
+changes. Press Ctrl-C to stop. Failed checks are logged and retried on the next
+interval.
 
 Use literal IP addresses, without CIDR suffixes.
 

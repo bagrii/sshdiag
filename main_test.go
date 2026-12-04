@@ -21,26 +21,22 @@ func TestConnectionResult(t *testing.T) {
 	tests := []struct {
 		name   string
 		probe  SSHConnectResult
-		result string
 		detail string
 	}{
-		{"connected", SSHConnectResult{Status: CSConnected}, "CONNECTED", "SSH protocol and authentication were not tested"},
-		{"refused", SSHConnectResult{Status: CSRefused}, "REFUSED", "connection was refused"},
-		{"timeout", SSHConnectResult{Status: CSTimeout}, "TIMEOUT", "cause is unknown"},
-		{"canceled", SSHConnectResult{Status: CSCancelled}, "CANCELED", "was canceled"},
-		{"network unreachable", SSHConnectResult{Status: CSNetunreach}, "NETWORK_UNREACHABLE", "network unreachable"},
-		{"host unreachable", SSHConnectResult{Status: CSHostunreach}, "HOST_UNREACHABLE", "host unreachable"},
-		{"other error", SSHConnectResult{Status: CSError, Err: errors.New("test dial error")}, "ERROR", "test dial error"},
-		{"error without details", SSHConnectResult{Status: CSError}, "ERROR", "connection attempt failed"},
-		{"unknown status", SSHConnectResult{Status: SSHConnectStatus(-1)}, "UNKNOWN", "unrecognized status"},
+		{"connected", SSHConnectResult{Status: CSConnected}, "SSH protocol and authentication were not tested"},
+		{"refused", SSHConnectResult{Status: CSRefused}, "connection was refused"},
+		{"timeout", SSHConnectResult{Status: CSTimeout}, "cause is unknown"},
+		{"canceled", SSHConnectResult{Status: CSCancelled}, "was canceled"},
+		{"network unreachable", SSHConnectResult{Status: CSNetunreach}, "network unreachable"},
+		{"host unreachable", SSHConnectResult{Status: CSHostunreach}, "host unreachable"},
+		{"other error", SSHConnectResult{Status: CSError, Err: errors.New("test dial error")}, "test dial error"},
+		{"error without details", SSHConnectResult{Status: CSError}, "connection attempt failed"},
+		{"unknown status", SSHConnectResult{Status: SSHConnectStatus(-1)}, "unrecognized status"},
 	}
 	for _, tt := range tests {
 		for _, allowed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/allowed=%t", tt.name, allowed), func(t *testing.T) {
-				result, explanation := connectionResult(tt.probe, allowed)
-				if result != tt.result {
-					t.Errorf("result = %q, want %q", result, tt.result)
-				}
+				explanation := connectionResult(tt.probe, allowed)
 				permission := "BLOCKED"
 				if allowed {
 					permission = "ALLOWED"
